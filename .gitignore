@@ -1,0 +1,8 @@
+# Build output
+build/
+
+# macOS
+.DS_Store
+
+# Generated iconset (icns is committed; the loose iconset isn't needed)
+assets/AppIcon.iconset/
