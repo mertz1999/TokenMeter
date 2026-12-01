@@ -10,6 +10,26 @@
 
 import Cocoa
 import ServiceManagement
+import Security
+
+// MARK: - Diagnostics (never logs tokens)
+
+let logURL: URL = {
+    let dir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs", isDirectory: true)
+    return dir.appendingPathComponent("TokenMeter.log")
+}()
+func log(_ msg: String) {
+    let ts = ISO8601DateFormatter().string(from: Date())
+    let line = "[\(ts)] \(msg)\n"
+    if let data = line.data(using: .utf8) {
+        if let fh = try? FileHandle(forWritingTo: logURL) {
+            fh.seekToEndOfFile(); fh.write(data); try? fh.close()
+        } else {
+            try? data.write(to: logURL)
+        }
+    }
+}
 
 // MARK: - Models
 
@@ -40,25 +60,38 @@ func runProcess(_ path: String, _ args: [String]) -> String? {
     return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-func claudeToken() -> String? {
-    guard let raw = runProcess("/usr/bin/security",
+// Read the Claude Code keychain item natively so the OS permission prompt is
+// attributed to TokenMeter (a one-time "Always Allow" then persists).
+// Returns (status, parsedJSON). Falls back to `security` CLI if the native
+// lookup can't find the item.
+func claudeCredentials() -> (status: OSStatus, json: [String: Any]?) {
+    let q: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "Claude Code-credentials",
+        kSecReturnData as String: true,
+        kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var out: AnyObject?
+    let st = SecItemCopyMatching(q as CFDictionary, &out)
+    if st == errSecSuccess, let d = out as? Data,
+       let json = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+        return (st, json)
+    }
+    // Fallback: CLI (covers items the native query can't match directly).
+    if st == errSecItemNotFound,
+       let raw = runProcess("/usr/bin/security",
             ["find-generic-password", "-s", "Claude Code-credentials", "-w"]),
-          let data = raw.data(using: .utf8),
-          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let oauth = json["claudeAiOauth"] as? [String: Any],
-          let tok = oauth["accessToken"] as? String, !tok.isEmpty
-    else { return nil }
-    return tok
+       let data = raw.data(using: .utf8),
+       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        log("claude: native miss, CLI fallback succeeded")
+        return (errSecSuccess, json)
+    }
+    return (st, nil)
 }
 
-func claudePlan() -> String {
-    guard let raw = runProcess("/usr/bin/security",
-            ["find-generic-password", "-s", "Claude Code-credentials", "-w"]),
-          let data = raw.data(using: .utf8),
-          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let oauth = json["claudeAiOauth"] as? [String: Any],
-          let sub = oauth["subscriptionType"] as? String
-    else { return "" }
+func claudePlan(from json: [String: Any]?) -> String {
+    guard let oauth = json?["claudeAiOauth"] as? [String: Any],
+          let sub = oauth["subscriptionType"] as? String else { return "" }
     return sub.replacingOccurrences(of: "max", with: "Max").capitalized
 }
 
@@ -97,12 +130,23 @@ func parseISO(_ s: String?) -> Date? {
 }
 
 func fetchClaude(completion: @escaping (Usage) -> Void) {
-    var u = Usage(label: "Claude Code", plan: claudePlan(),
+    let (status, creds) = claudeCredentials()
+    var u = Usage(label: "Claude Code", plan: claudePlan(from: creds),
                   primaryPct: nil, primaryReset: nil, primaryName: "Weekly",
                   secondaryPct: nil, secondaryReset: nil, secondaryName: "5-hour",
                   extra: nil, error: nil)
-    guard let tok = claudeToken() else {
-        u.error = "Not signed in (run `claude`)"; completion(u); return
+    let tok = (creds?["claudeAiOauth"] as? [String: Any])?["accessToken"] as? String
+    guard let tok = tok, !tok.isEmpty else {
+        switch status {
+        case errSecItemNotFound:
+            u.error = "Not signed in (run `claude`)"
+        case errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed:
+            u.error = "Keychain blocked — reopen & click “Always Allow”"
+        default:
+            u.error = "Keychain error \(status)"
+        }
+        log("claude: no token (OSStatus \(status)) -> \(u.error ?? "")")
+        completion(u); return
     }
     var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
     req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
@@ -111,6 +155,8 @@ func fetchClaude(completion: @escaping (Usage) -> Void) {
     req.setValue("TokenMeter (macOS menu bar)", forHTTPHeaderField: "User-Agent")
     req.timeoutInterval = 15
     URLSession.shared.dataTask(with: req) { data, resp, err in
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        log("claude: HTTP \(code) token-len \(tok.count)")
         if let err = err { u.error = err.localizedDescription; completion(u); return }
         guard let data = data,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -147,6 +193,8 @@ func fetchCodex(completion: @escaping (Usage) -> Void) {
     req.setValue("TokenMeter (macOS menu bar)", forHTTPHeaderField: "User-Agent")
     req.timeoutInterval = 15
     URLSession.shared.dataTask(with: req) { data, resp, err in
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        log("codex: HTTP \(code)")
         if let err = err { u.error = err.localizedDescription; completion(u); return }
         guard let data = data,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -241,8 +289,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func refresh() {
-        fetchClaude { u in DispatchQueue.main.async { self.claude = u; self.render() } }
-        fetchCodex  { u in DispatchQueue.main.async { self.codex  = u; self.render() } }
+        // Credential reads can block on a Keychain permission prompt, so never
+        // run them on the main thread — that would freeze the menu + UI.
+        DispatchQueue.global(qos: .utility).async {
+            fetchClaude { u in DispatchQueue.main.async { self.claude = u; self.render() } }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            fetchCodex { u in DispatchQueue.main.async { self.codex = u; self.render() } }
+        }
     }
 
     func color(forUsed pct: Double?) -> NSColor {
